@@ -1,0 +1,47 @@
+{
+  "name": "pi-ide",
+  "displayName": "pi IDE Integration",
+  "description": "Connects your editor to the pi coding agent — shares active file and selection context over a Unix socket.",
+  "version": "0.1.0",
+  "publisher": "nsa",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nunojsa/pi-ide.git",
+    "directory": "vscode"
+  },
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "pi-ide.restart",
+        "title": "pi: Restart IDE Server"
+      },
+      {
+        "command": "pi-ide.status",
+        "title": "pi: Show Connection Status"
+      }
+    ]
+  },
+  "scripts": {
+    "build": "esbuild extension.ts --bundle --platform=node --target=node18 --format=cjs --external:vscode --outfile=out/extension.js",
+    "watch": "esbuild extension.ts --bundle --platform=node --target=node18 --format=cjs --external:vscode --outfile=out/extension.js --watch",
+    "check": "tsc --noEmit",
+    "package": "npm run build && npx @vscode/vsce package --no-dependencies"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@types/vscode": "^1.80.0",
+    "esbuild": "^0.23.0",
+    "typescript": "^5.0.0"
+  }
+}
