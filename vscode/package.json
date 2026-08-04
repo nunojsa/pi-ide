@@ -11,7 +11,7 @@
     "directory": "vscode"
   },
   "engines": {
-    "vscode": "^1.80.0"
+    "vscode": "^1.95.0"
   },
   "categories": [
     "Other"
@@ -29,18 +29,146 @@
       {
         "command": "pi-ide.status",
         "title": "pi: Show Connection Status"
+      },
+      {
+        "command": "pi-ide.addComment",
+        "title": "Post",
+        "enablement": "!commentIsEmpty"
+      },
+      {
+        "command": "pi-ide.editComment",
+        "title": "Edit",
+        "icon": "$(edit)"
+      },
+      {
+        "command": "pi-ide.saveComment",
+        "title": "Save"
+      },
+      {
+        "command": "pi-ide.cancelEditComment",
+        "title": "Cancel"
+      },
+      {
+        "command": "pi-ide.deleteComment",
+        "title": "Delete",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "pi-ide.submitReview",
+        "title": "pi: Submit Review Feedback",
+        "icon": "$(check)",
+        "enablement": "pi-ide.reviewActive"
+      },
+      {
+        "command": "pi-ide.cancelReview",
+        "title": "pi: Cancel Review",
+        "icon": "$(close)",
+        "enablement": "pi-ide.reviewActive"
+      },
+      {
+        "command": "pi-ide.openReviewDiff",
+        "title": "Open Change"
       }
-    ]
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "pi-ide-review",
+          "title": "Pi Review",
+          "icon": "icons/ide-icon.png"
+        }
+      ]
+    },
+    "views": {
+      "pi-ide-review": [
+        {
+          "id": "pi-ide.reviewFiles",
+          "name": "Files",
+          "when": "pi-ide.reviewActive"
+        }
+      ]
+    },
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "pi-ide.addComment",
+          "when": "false"
+        },
+        {
+          "command": "pi-ide.openReviewDiff",
+          "when": "false"
+        },
+        {
+          "command": "pi-ide.editComment",
+          "when": "false"
+        },
+        {
+          "command": "pi-ide.saveComment",
+          "when": "false"
+        },
+        {
+          "command": "pi-ide.cancelEditComment",
+          "when": "false"
+        },
+        {
+          "command": "pi-ide.deleteComment",
+          "when": "false"
+        }
+      ],
+      "comments/commentThread/context": [
+        {
+          "command": "pi-ide.addComment",
+          "group": "inline",
+          "when": "commentController == pi-ide.review"
+        }
+      ],
+      "comments/comment/title": [
+        {
+          "command": "pi-ide.editComment",
+          "group": "group@1",
+          "when": "commentController == pi-ide.review && comment == pi-ide.review"
+        },
+        {
+          "command": "pi-ide.deleteComment",
+          "group": "group@2",
+          "when": "commentController == pi-ide.review && comment == pi-ide.review"
+        }
+      ],
+      "comments/comment/context": [
+        {
+          "command": "pi-ide.cancelEditComment",
+          "group": "inline@1",
+          "when": "commentController == pi-ide.review && comment == pi-ide.review"
+        },
+        {
+          "command": "pi-ide.saveComment",
+          "group": "inline@2",
+          "when": "commentController == pi-ide.review && comment == pi-ide.review"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "pi-ide.submitReview",
+          "group": "navigation@1",
+          "when": "view == pi-ide.reviewFiles"
+        },
+        {
+          "command": "pi-ide.cancelReview",
+          "group": "navigation@2",
+          "when": "view == pi-ide.reviewFiles"
+        }
+      ]
+    }
   },
   "scripts": {
     "build": "esbuild extension.ts --bundle --platform=node --target=node18 --format=cjs --external:vscode --outfile=out/extension.js",
     "watch": "esbuild extension.ts --bundle --platform=node --target=node18 --format=cjs --external:vscode --outfile=out/extension.js --watch",
-    "check": "tsc --noEmit",
-    "package": "npm run build && npx @vscode/vsce package --no-dependencies"
+    "check": "tsc --noEmit && node check-commands.mjs",
+    "package": "npm run check && npm run build && npx @vscode/vsce package --no-dependencies"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",
-    "@types/vscode": "^1.80.0",
+    "@types/vscode": "^1.95.0",
     "esbuild": "^0.23.0",
     "typescript": "^5.0.0"
   }

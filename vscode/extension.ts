@@ -19,11 +19,11 @@ import * as path from "node:path";
 import {
   IDE_SOCK_DIR,
   type IdeContext,
+  type IdeReviewRequest,
+  type IdeReviewResult,
 } from "../protocol.ts";
+import { registerReviewCommands, startReview } from "./review.ts";
 
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
 
 const DEBOUNCE_MS = 200;
 
@@ -31,18 +31,12 @@ const DEBOUNCE_MS = 200;
  *  shows in `/ide` from this filename — there is no in-band handshake. */
 const IDE_NAME = "vscode";
 
-// ---------------------------------------------------------------------------
-// Server state
-// ---------------------------------------------------------------------------
 
 let server: net.Server | null = null;
 const clients: Set<net.Socket> = new Set();
 let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 let statusBarItem: vscode.StatusBarItem | null = null;
 
-// ---------------------------------------------------------------------------
-// Activation
-// ---------------------------------------------------------------------------
 
 export function activate(context: vscode.ExtensionContext) {
   const workspaceRoot = getWorkspaceRoot();
@@ -91,6 +85,8 @@ export function activate(context: vscode.ExtensionContext) {
       );
     }),
   );
+
+  registerReviewCommands(context);
 
   // Cleanup on deactivate
   context.subscriptions.push({
@@ -151,6 +147,23 @@ function startServer(sockDir: string, sockPath: string): void {
       client.write(JSON.stringify(ctx) + "\n");
     }
 
+    // Read newline-delimited JSON messages from pi.
+    let recvBuffer = "";
+    client.on("data", (chunk: Buffer) => {
+      recvBuffer += chunk.toString("utf8");
+      // Cap to prevent runaway memory; mirrors the pi side.
+      if (recvBuffer.length > 64 * 1024) {
+        client.destroy();
+        return;
+      }
+      let nl: number;
+      while ((nl = recvBuffer.indexOf("\n")) !== -1) {
+        const line = recvBuffer.slice(0, nl).trim();
+        recvBuffer = recvBuffer.slice(nl + 1);
+        if (line) handlePiMessage(line, client);
+      }
+    });
+
     client.on("close", () => {
       clients.delete(client);
       updateStatusBar(clients.size);
@@ -197,9 +210,6 @@ function stopServer(sockPath: string): void {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Context push
-// ---------------------------------------------------------------------------
 
 function pushContextDebounced(): void {
   if (debounceTimer) clearTimeout(debounceTimer);
@@ -215,6 +225,35 @@ function pushContextDebounced(): void {
       }
     }
   }, DEBOUNCE_MS);
+}
+
+
+function handlePiMessage(line: string, client: net.Socket): void {
+  let msg: IdeReviewRequest;
+  try {
+    msg = JSON.parse(line);
+  } catch (err) {
+    if (err instanceof SyntaxError) return; // ignore malformed line
+    throw err;
+  }
+  const root = getWorkspaceRoot();
+  if (!root) {
+    sendToClient(client, {
+      type: "reviewResult",
+      status: "cancelled",
+      comments: [],
+    });
+    return;
+  }
+  void startReview(msg, root, (result) => sendToClient(client, result));
+}
+
+function sendToClient(client: net.Socket, msg: IdeReviewResult): void {
+  try {
+    client.write(JSON.stringify(msg) + "\n");
+  } catch {
+    // Client gone — nothing to do; the close handler cleans up.
+  }
 }
 
 function buildContext(): IdeContext | null {
