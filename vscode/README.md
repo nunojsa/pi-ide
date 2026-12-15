@@ -74,6 +74,11 @@ Comments can be edited or deleted before you submit. Submitting sends them all t
 pi along with the surrounding diff lines; cancelling discards them and unblocks
 pi.
 
+**Known limitation:** in the inline diff view (`"diffEditor.renderSideBySide":
+false`), VS Code doesn't allow comments on the old side. That means you can't
+comment on removed lines, or on deleted files at all. Switch to the side-by-side
+view to comment on them.
+
 ## Commands
 
 Command palette:
