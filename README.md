@@ -46,18 +46,27 @@ instructions.
 | Command | Description |
 |---------|-------------|
 | `/ide` | Scan for running IDEs and connect (or disconnect) |
-| `/ide-review` | Open a review of the current changes in the connected IDE |
+| `/ide-review [rev \| A..B]` | Review the current changes, or the given commit(s) one by one, in the connected IDE |
 
 ## Code review
 
 `/ide-review` turns the editor into the review surface for pi's work:
 
-1. Pi lists the files changed against HEAD (`git diff --name-only HEAD`, so both
-   staged and unstaged changes) and asks the IDE to open a review over them.
-2. The IDE shows a **Pi Review** panel with those files and opens the first as a
-   working-tree-vs-HEAD diff. Comment on any line, on either side of the diff.
+1. Pi lists what to review and asks the IDE to open a review over it:
+   - no argument: the files changed against HEAD, staged and unstaged;
+   - `rev`: that one commit;
+   - `A..B` (e.g. `HEAD~3..`): every commit in the range, oldest first. Merge
+     commits are skipped with a warning.
+2. The IDE shows a **Pi Review** panel with those files, grouped under each
+   commit when reviewing commits, and opens the first one's diff. Comment on any
+   line, on either side of the diff.
 3. **Submit** sends your comments back to pi, which turns them into a feedback
    message and starts a turn. **Cancel** returns nothing and pi carries on.
+
+Reviewing commits one by one keeps each diff small: when an agent has done a lot
+of work, ask it to commit in logical chunks, then review `/ide-review <base>..`.
+Comments are grouped per commit in the feedback, and pi is asked to fix each one
+in the commit it was made on.
 
 Each comment travels with the few lines of diff around it, captured at review
 time, so the model sees what you saw even if the file changes later. Pi is
@@ -80,7 +89,8 @@ comments it disagrees with.
   - a `reviewResult` message when a review is submitted or cancelled.
 - pi injects an `[IDE Context]` message before each agent turn so the model sees
   the active file and can call `read` if relevant.
-- `/ide-review` sends a `review` request the other way, listing the files to open.
+- `/ide-review` sends a `review` request the other way, listing the changesets
+  (working tree or commits) and their files.
 
 The wire format is newline-delimited JSON; see [`protocol.ts`](protocol.ts).
 

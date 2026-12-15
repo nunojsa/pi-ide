@@ -3,13 +3,15 @@
  *
  * Implements the IDE-side review flow end to end:
  *   • Review session lifecycle (start, comment threads, submit/cancel)
- *   • Diff editor opener (working-tree vs HEAD, with empty-document URIs
- *     substituted on the missing side for added/deleted files)
- *   • Side-panel tree of files in the active review (gated on the
- *     `pi-ide.reviewActive` context key in package.json)
+ *   • Diff editor opener for each changeset pi sends: the working tree
+ *     against HEAD, or a single commit against its parent. An empty
+ *     document stands in for the missing side of added/deleted files.
+ *   • Side-panel tree of the review (gated on the `pi-ide.reviewActive`
+ *     context key in package.json): a flat file list for the working
+ *     tree, files grouped under each commit otherwise
  *   • Per-comment unified-diff snippet capture (with `>` markers on
- *     commented lines, falling back to a numbered post-change excerpt
- *     when no hunk covers the commented line)
+ *     commented lines, falling back to a numbered excerpt of the
+ *     commented side when no hunk covers the commented line)
  *
  * Only one review is active per VS Code window.
  *
@@ -23,17 +25,18 @@
 
 import * as vscode from "vscode";
 import * as path from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import type {
   IdeReviewRequest,
   IdeReviewResult,
+  ReviewChangeset,
   ReviewComment,
+  ReviewFile,
 } from "../protocol.ts";
-import type {
-  API as GitApi,
-  GitExtension,
-  Repository as GitRepository,
-} from "./@types/git";
-import { Status } from "./@types/git.constants.ts";
+import type { API as GitApi, GitExtension } from "./@types/git";
+
+const execFileAsync = promisify(execFile);
 
 const REVIEW_ACTIVE_CONTEXT_KEY = "pi-ide.reviewActive";
 
@@ -46,10 +49,14 @@ const CONTEXT_BEFORE = 7;
  *  diff hunk covering the commented line (e.g. the line is unchanged). */
 const FALLBACK_CONTEXT_LINES = 3;
 
+/** Scheme of the read-only documents holding a file as of a git object
+ *  (`?ref=<object id>`). Served by the content provider registered in
+ *  {@link registerReviewCommands}. */
+const REVIEW_SCHEME = "pi-review";
+
 /** Synthetic empty document used as a side of a diff when the file
- *  doesn't exist at HEAD (new) or in the working tree (deleted). The
- *  content provider is registered in {@link registerReviewCommands}. */
-const EMPTY_URI = vscode.Uri.parse("pi-review-empty:/empty");
+ *  doesn't exist before (added) or after (deleted) the change. */
+const EMPTY_URI = vscode.Uri.from({ scheme: REVIEW_SCHEME, path: "/empty" });
 
 // ---------------------------------------------------------------------------
 // vscode.git API access. Types come from the vendored ./types/git.d.ts
@@ -70,71 +77,146 @@ async function getGitApi(): Promise<GitApi | null> {
 }
 
 // ---------------------------------------------------------------------------
+// Review entries: one per file per changeset, with both sides of its diff.
+// ---------------------------------------------------------------------------
+
+interface ReviewEntry {
+  changeset: ReviewChangeset;
+  file: ReviewFile;
+  /** Pre-change side; EMPTY_URI for added files. */
+  left: vscode.Uri;
+  /** Post-change side: the file itself for the working tree, the file as
+   *  of the commit otherwise; EMPTY_URI for deleted files. */
+  right: vscode.Uri;
+}
+
+function makeEntry(
+  workspaceRoot: string,
+  changeset: ReviewChangeset,
+  file: ReviewFile,
+): ReviewEntry {
+  // `side` keeps the URIs unique: when a file changes in two consecutive
+  // commits, the first one's post-change side and the second one's
+  // pre-change side are the same blob, but must be distinct documents so
+  // a comment lands on the diff it was written in.
+  const at = (rel: string, ref: string, side: "old" | "new") =>
+    vscode.Uri.file(path.join(workspaceRoot, rel)).with({
+      scheme: REVIEW_SCHEME,
+      query: new URLSearchParams({ ref, side }).toString(),
+    });
+
+  const left =
+    file.status === "added"
+      ? EMPTY_URI
+      : at(file.oldPath ?? file.path, changeset.base, "old");
+  const right =
+    file.status === "deleted"
+      ? EMPTY_URI
+      : changeset.commit
+        ? at(file.path, changeset.commit, "new")
+        : vscode.Uri.file(path.join(workspaceRoot, file.path));
+  return { changeset, file, left, right };
+}
+
+/** Short name of a changeset for titles: short commit id or "Working Tree". */
+function changesetRef(changeset: ReviewChangeset): string {
+  return changeset.commit ? changeset.commit.slice(0, 7) : "Working Tree";
+}
+
+function commentCountLabel(n: number): string | undefined {
+  return n > 0 ? `${n} comment${n === 1 ? "" : "s"}` : undefined;
+}
+
+// ---------------------------------------------------------------------------
 // Side-panel tree provider
 //
 // Visible only while a review is active (gated by `pi-ide.reviewActive`).
-// Each item is a file; clicking opens its diff via `pi-ide.openReviewDiff`.
-// File icons come from VS Code's built-in icon theme via `resourceUri`.
+// Working tree: a flat list of files. Commits: one expandable item per
+// commit with its files below. Clicking a file opens its diff via
+// `pi-ide.openReviewDiff`. File icons come from VS Code's built-in icon
+// theme via `resourceUri`.
 // ---------------------------------------------------------------------------
 
-class FileItem extends vscode.TreeItem {
+class ChangesetItem extends vscode.TreeItem {
   constructor(
-    public readonly relPath: string,
-    public readonly resource: vscode.Uri,
+    public readonly changeset: ReviewChangeset,
     commentCount: number,
   ) {
-    super(relPath, vscode.TreeItemCollapsibleState.None);
+    super(
+      `${changesetRef(changeset)} ${changeset.subject ?? ""}`,
+      vscode.TreeItemCollapsibleState.Expanded,
+    );
+    this.iconPath = new vscode.ThemeIcon("git-commit");
+    this.tooltip = `${changeset.commit}\n${changeset.subject ?? ""}`;
+    this.description = commentCountLabel(commentCount);
+  }
+}
+
+class FileItem extends vscode.TreeItem {
+  constructor(entry: ReviewEntry, workspaceRoot: string, commentCount: number) {
+    super(entry.file.path, vscode.TreeItemCollapsibleState.None);
+    const resource = vscode.Uri.file(path.join(workspaceRoot, entry.file.path));
     // resourceUri makes VS Code render the appropriate file-type icon.
     this.resourceUri = resource;
     this.tooltip = resource.fsPath;
-    if (commentCount > 0) {
-      this.description = `${commentCount} comment${commentCount === 1 ? "" : "s"}`;
-    }
+    this.description = commentCountLabel(commentCount);
     this.command = {
       command: "pi-ide.openReviewDiff",
       title: "Open Change",
-      arguments: [resource],
+      arguments: [entry],
     };
   }
 }
 
-class ReviewTreeProvider implements vscode.TreeDataProvider<FileItem> {
-  private readonly _onDidChange = new vscode.EventEmitter<FileItem | undefined>();
+type ReviewTreeItem = ChangesetItem | FileItem;
+
+class ReviewTreeProvider implements vscode.TreeDataProvider<ReviewTreeItem> {
+  private readonly _onDidChange = new vscode.EventEmitter<ReviewTreeItem | undefined>();
   readonly onDidChangeTreeData = this._onDidChange.event;
 
-  private files: string[] = [];
+  private entries: ReviewEntry[] = [];
   private workspaceRoot = "";
-  /** Comment count keyed by absolute fsPath. */
-  private counts = new Map<string, number>();
+  private counts = new Map<ReviewEntry, number>();
 
-  setReview(workspaceRoot: string, files: string[]): void {
+  setReview(workspaceRoot: string, entries: ReviewEntry[]): void {
     this.workspaceRoot = workspaceRoot;
-    this.files = files;
+    this.entries = entries;
     this.counts.clear();
     this._onDidChange.fire(undefined);
   }
 
   clear(): void {
-    this.files = [];
+    this.entries = [];
     this.counts.clear();
     this._onDidChange.fire(undefined);
   }
 
-  /** Replace per-file counts. Caller passes a Map<fsPath, count>. */
-  setCounts(counts: Map<string, number>): void {
+  /** Replace per-entry comment counts. */
+  setCounts(counts: Map<ReviewEntry, number>): void {
     this.counts = counts;
     this._onDidChange.fire(undefined);
   }
 
-  getTreeItem(element: FileItem): vscode.TreeItem {
+  getTreeItem(element: ReviewTreeItem): vscode.TreeItem {
     return element;
   }
 
-  getChildren(): FileItem[] {
-    return this.files.map((rel) => {
-      const fsPath = path.join(this.workspaceRoot, rel);
-      const uri = vscode.Uri.file(fsPath);
-      return new FileItem(rel, uri, this.counts.get(fsPath) ?? 0);
+  getChildren(element?: ReviewTreeItem): ReviewTreeItem[] {
+    if (element instanceof FileItem) return [];
+    const files = (cs?: ReviewChangeset) =>
+      this.entries
+        .filter((e) => !cs || e.changeset === cs)
+        .map((e) => new FileItem(e, this.workspaceRoot, this.counts.get(e) ?? 0));
+    if (element) return files(element.changeset);
+    if (!this.entries[0]?.changeset.commit) return files();
+
+    const changesets = [...new Set(this.entries.map((e) => e.changeset))];
+    return changesets.map((cs) => {
+      let n = 0;
+      for (const e of this.entries) {
+        if (e.changeset === cs) n += this.counts.get(e) ?? 0;
+      }
+      return new ChangesetItem(cs, n);
     });
   }
 }
@@ -171,8 +253,10 @@ interface ReviewState {
   controller: vscode.CommentController;
   /** Threads created by the user during this review. */
   threads: Set<vscode.CommentThread>;
-  /** fsPaths of files in this review (scopes commentingRangeProvider). */
-  reviewPaths: Set<string>;
+  /** Every diff side of this review, keyed by `uri.toString()`. Scopes
+   *  commenting and tab cleanup, and tells which file, changeset and side
+   *  a comment thread belongs to. */
+  sides: Map<string, { entry: ReviewEntry; side: "old" | "new" }>;
   workspaceRoot: string;
   send: (result: IdeReviewResult) => void;
   /** Set after submit/cancel to prevent double-finalization. */
@@ -186,8 +270,15 @@ export function registerReviewCommands(
 ): void {
   context.subscriptions.push(
     vscode.window.registerTreeDataProvider("pi-ide.reviewFiles", reviewTree),
-    vscode.workspace.registerTextDocumentContentProvider("pi-review-empty", {
-      provideTextDocumentContent: () => "",
+    vscode.workspace.registerTextDocumentContentProvider(REVIEW_SCHEME, {
+      async provideTextDocumentContent(uri) {
+        const ref = new URLSearchParams(uri.query).get("ref");
+        if (!ref) return ""; // EMPTY_URI
+        const file = vscode.Uri.file(uri.fsPath);
+        const repo = (await getGitApi())?.getRepository(file);
+        if (!repo) throw new Error(`No git repository for ${file.fsPath}`);
+        return repo.show(ref, file.fsPath);
+      },
     }),
     // NOTE: these ids must match `contributes.commands` / `contributes.menus`
     // in package.json. A mismatch is silent at build time and shows up only
@@ -220,50 +311,21 @@ export function registerReviewCommands(
     ),
     vscode.commands.registerCommand(
       "pi-ide.openReviewDiff",
-      (resource: vscode.Uri) => openReviewDiff(resource),
+      (entry: ReviewEntry) => openReviewDiff(entry),
     ),
   );
 }
 
 
-/**
- * Open a working-tree-vs-HEAD diff for a single file. Works uniformly
- * for modified, added (new), and deleted files by substituting an empty
- * document on whichever side doesn't exist. `toGitUri(uri, "HEAD")`
- * errors on open if the path doesn't exist at HEAD, hence EMPTY_URI for
- * new / deleted files.
- */
-async function openReviewDiff(resource: vscode.Uri): Promise<void> {
-  const api = await getGitApi();
-  if (!api) return;
-
-  let leftUri: vscode.Uri;
-  let rightUri: vscode.Uri;
-  const repo = api.getRepository(resource);
-  const change = repo
-    ? [...repo.state.indexChanges, ...repo.state.workingTreeChanges].find(
-        (c) => c.uri.fsPath === resource.fsPath,
-      )
-    : undefined;
-  switch (change?.status) {
-    case Status.INDEX_ADDED:
-    case Status.INTENT_TO_ADD:
-      leftUri = EMPTY_URI;
-      rightUri = resource;
-      break;
-    case Status.INDEX_DELETED:
-    case Status.DELETED:
-      leftUri = api.toGitUri(resource, "HEAD");
-      rightUri = EMPTY_URI;
-      break;
-    default:
-      leftUri = api.toGitUri(resource, "HEAD");
-      rightUri = resource;
-      break;
-  }
-
-  const title = `${path.basename(resource.fsPath)} (Working Tree)`;
-  await vscode.commands.executeCommand("vscode.diff", leftUri, rightUri, title);
+/** Open the diff of one file of one changeset. */
+async function openReviewDiff(entry: ReviewEntry): Promise<void> {
+  const title = `${path.basename(entry.file.path)} (${changesetRef(entry.changeset)})`;
+  await vscode.commands.executeCommand(
+    "vscode.diff",
+    entry.left,
+    entry.right,
+    title,
+  );
 }
 
 
@@ -277,14 +339,25 @@ export async function startReview(
   workspaceRoot: string,
   send: (result: IdeReviewResult) => void,
 ): Promise<void> {
-  if (state) {
+  // The changesets check rejects requests from a pi that predates them,
+  // which would otherwise throw here and leave pi waiting forever.
+  if (state || !Array.isArray(request.changesets)) {
     send({ type: "reviewResult", status: "cancelled", comments: [] });
     return;
   }
 
-  const reviewPaths = new Set(
-    request.files.map((f) => path.join(workspaceRoot, f)),
+  const entries = request.changesets.flatMap((cs) =>
+    cs.files.map((f) => makeEntry(workspaceRoot, cs, f)),
   );
+  const sides: ReviewState["sides"] = new Map();
+  for (const entry of entries) {
+    if (entry.left !== EMPTY_URI) {
+      sides.set(entry.left.toString(), { entry, side: "old" });
+    }
+    if (entry.right !== EMPTY_URI) {
+      sides.set(entry.right.toString(), { entry, side: "new" });
+    }
+  }
 
   const controller = vscode.comments.createCommentController(
     "pi-ide.review",
@@ -292,9 +365,10 @@ export async function startReview(
   );
   controller.commentingRangeProvider = {
     provideCommentingRanges(document) {
-      // Match by fsPath because the diff editor presents the same file
-      // under both `file:` (right side) and `git:` (left side) URIs.
-      if (!reviewPaths.has(document.uri.fsPath)) return [];
+      // Only the sides of this review's diffs. In a working-tree review
+      // the post-change side is the file itself, so a plain editor of it
+      // is commentable too.
+      if (!sides.has(document.uri.toString())) return [];
       const last = Math.max(0, document.lineCount - 1);
       return [new vscode.Range(0, 0, last, 0)];
     },
@@ -303,7 +377,7 @@ export async function startReview(
   state = {
     controller,
     threads: new Set(),
-    reviewPaths,
+    sides,
     workspaceRoot,
     send,
     finished: false,
@@ -314,7 +388,7 @@ export async function startReview(
     REVIEW_ACTIVE_CONTEXT_KEY,
     true,
   );
-  reviewTree.setReview(workspaceRoot, request.files);
+  reviewTree.setReview(workspaceRoot, entries);
   refreshCounts();
 
   // Reveal the side panel so the user immediately sees the file list.
@@ -324,11 +398,10 @@ export async function startReview(
   // the side panel handles navigation to the rest. Auto-opening every
   // file tends to land them all in the same preview tab, which is
   // confusing.
-  const first = request.files[0];
+  const first = entries[0];
   if (first) {
-    const uri = vscode.Uri.file(path.join(workspaceRoot, first));
     try {
-      await openReviewDiff(uri);
+      await openReviewDiff(first);
     } catch {
       // Best-effort — user can still pick from the side panel.
     }
@@ -429,12 +502,11 @@ function findComment(
 /* Push per-file comment counts to the side panel. */
 function refreshCounts(): void {
   if (!state) return;
-  const counts = new Map<string, number>();
+  const counts = new Map<ReviewEntry, number>();
   for (const t of state.threads) {
-    counts.set(
-      t.uri.fsPath,
-      (counts.get(t.uri.fsPath) ?? 0) + t.comments.length,
-    );
+    const entry = state.sides.get(t.uri.toString())?.entry;
+    if (!entry) continue;
+    counts.set(entry, (counts.get(entry) ?? 0) + t.comments.length);
   }
   reviewTree.setCounts(counts);
 }
@@ -449,20 +521,23 @@ async function finishReview(
   let comments: ReviewComment[] = [];
   if (status === "submitted") {
     comments = await Promise.all(
-      Array.from(s.threads).map((t) => serializeThread(t, s.workspaceRoot)),
+      Array.from(s.threads).map((t) => serializeThread(t, s)),
     );
   }
 
   s.send({ type: "reviewResult", status, comments });
 
-  // Close any diff tabs we opened for this review. Match by the
-  // right-hand (modified) side so user-opened plain editors of the same
-  // files survive.
+  // Close the diff tabs of this review, and any stray read-only snapshot
+  // tabs (e.g. "Open File" from a commit diff). Diffs only, otherwise, so
+  // user-opened plain editors of the same files survive.
   for (const group of vscode.window.tabGroups.all) {
     const toClose = group.tabs.filter(
       (tab) =>
-        tab.input instanceof vscode.TabInputTextDiff &&
-        s.reviewPaths.has(tab.input.modified.fsPath),
+        (tab.input instanceof vscode.TabInputTextDiff &&
+          (s.sides.has(tab.input.original.toString()) ||
+            s.sides.has(tab.input.modified.toString()))) ||
+        (tab.input instanceof vscode.TabInputText &&
+          tab.input.uri.scheme === REVIEW_SCHEME),
     );
     if (toClose.length > 0) {
       await vscode.window.tabGroups.close(toClose);
@@ -482,7 +557,7 @@ async function finishReview(
 
 async function serializeThread(
   thread: vscode.CommentThread,
-  workspaceRoot: string,
+  s: ReviewState,
 ): Promise<ReviewComment> {
   // `range` is optional in newer API (file-level comments). Our
   // commenting range provider only ever yields line ranges, so this
@@ -491,20 +566,27 @@ async function serializeThread(
   const range = thread.range;
   const startLine = (range ? range.start.line : 0) + 1; // VS Code is 0-indexed
   const endLine = (range ? range.end.line : 0) + 1;
-  const filePath = path.relative(workspaceRoot, thread.uri.fsPath);
+  // Threads only exist on review sides (see commentingRangeProvider).
+  const found = s.sides.get(thread.uri.toString());
+  const filePath = found
+    ? found.side === "old"
+      ? (found.entry.file.oldPath ?? found.entry.file.path)
+      : found.entry.file.path
+    : path.relative(s.workspaceRoot, thread.uri.fsPath);
   const text = thread.comments
     .map((c) => (typeof c.body === "string" ? c.body : c.body.value))
     .filter((s) => s.length > 0)
     .join("\n\n");
 
   // Prefer a unified-diff snippet so the agent sees +/- changes around
-  // the commented line. Fall back to a plain post-change excerpt when
-  // there is no hunk covering the line (e.g. it is unchanged).
+  // the commented line. Fall back to a plain excerpt of the commented
+  // side when there is no hunk covering the line (e.g. it is unchanged).
   let context: string[] = [];
-  if (thread.uri.scheme === "file") {
+  if (found) {
     const diffCtx = await getDiffContext(
-      workspaceRoot,
-      thread.uri.fsPath,
+      s.workspaceRoot,
+      found.entry,
+      found.side,
       startLine,
       endLine,
     );
@@ -536,6 +618,8 @@ async function serializeThread(
     context,
   };
   if (endLine !== startLine) comment.endLine = endLine;
+  if (found?.entry.changeset.commit) comment.commit = found.entry.changeset.commit;
+  if (found?.side === "old") comment.side = "old";
   return comment;
 }
 
@@ -550,43 +634,55 @@ interface Hunk {
 }
 
 /**
- * Pull `git diff HEAD -- <file>` for a path, locate the hunk containing
- * the commented line(s), and render up to {@link CONTEXT_BEFORE} lines
- * of context before plus the commented range itself, with `>` marking
- * commented lines. Returns null when no useful diff context can be
- * produced (no hunk covers the line, git unavailable, etc.) — callers
- * should fall back to a post-change excerpt in that case.
+ * Pull the entry's diff, locate the hunk containing the commented
+ * line(s) on the commented side, and render up to {@link CONTEXT_BEFORE}
+ * lines of context before plus the commented range itself, with `>`
+ * marking commented lines. Returns null when no useful diff context can
+ * be produced (no hunk covers the line, git unavailable, etc.) — callers
+ * should fall back to an excerpt of the commented side in that case.
  */
 async function getDiffContext(
   workspaceRoot: string,
-  filePath: string,
+  entry: ReviewEntry,
+  side: "old" | "new",
   startLine: number,
   endLine: number,
 ): Promise<string[] | null> {
-  const diff = await getRawDiff(workspaceRoot, filePath);
+  const diff = await getRawDiff(workspaceRoot, entry);
   if (!diff) return null;
   const hunks = parseHunks(diff);
-  const hunk = hunks.find(
-    (h) => startLine >= h.newStart && startLine < h.newStart + h.newCount,
-  );
+  const hunk = hunks.find((h) => {
+    const [start, count] =
+      side === "old" ? [h.oldStart, h.oldCount] : [h.newStart, h.newCount];
+    return startLine >= start && startLine < start + count;
+  });
   if (!hunk) return null;
-  return renderHunk(hunk, startLine, endLine);
+  return renderHunk(hunk, side, startLine, endLine);
 }
 
+/**
+ * `git diff <base> [<commit>] -- [<oldPath>] <path>`: the working tree
+ * (staged and unstaged) or the commit against `base`. Run directly
+ * rather than through the git extension API, whose diff calls take a
+ * single path (so renames come out as whole-file additions) and diff
+ * commits from the merge base (which fails against the empty tree of a
+ * root commit). The git binary is still the one VS Code is set up with.
+ */
 async function getRawDiff(
   workspaceRoot: string,
-  filePath: string,
+  { changeset, file }: ReviewEntry,
 ): Promise<string | null> {
   const api = await getGitApi();
   if (!api) return null;
-  const repo = api.getRepository(vscode.Uri.file(workspaceRoot));
-  if (!repo) return null;
+  const args = ["diff", "--no-color", "--no-ext-diff", "-M", changeset.base];
+  if (changeset.commit) args.push(changeset.commit);
+  args.push("--", ...(file.oldPath ? [file.oldPath] : []), file.path);
   try {
-    // `diffWith("HEAD", path)` runs `git diff HEAD -- <path>` — proper
-    // working-tree-vs-HEAD diff, including staged-new files. Do NOT use
-    // `diffWithHEAD(path)`; despite the name it runs `git diff -- <path>`
-    // (working tree vs INDEX) and returns empty for staged-new files.
-    return await repo.diffWith("HEAD", filePath);
+    const { stdout } = await execFileAsync(api.git.path, args, {
+      cwd: workspaceRoot,
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    return stdout;
   } catch {
     return null;
   }
@@ -636,27 +732,30 @@ function parseHunks(diff: string): Hunk[] {
 /**
  * Render up to {@link CONTEXT_BEFORE} lines before the commented range,
  * followed by the commented range itself. Lines are prefixed with `>`
- * if commented, ` ` otherwise. Deleted (`-`) lines never get a `>`
- * marker because the commenting UI only anchors on the new side.
+ * if commented, ` ` otherwise. Line numbers count on the commented
+ * side, and lines absent from it (`-` on the new side, `+` on the old
+ * side) never get a `>` marker.
  */
 function renderHunk(
   hunk: Hunk,
+  side: "old" | "new",
   commentStart: number,
   commentEnd: number,
 ): string[] {
   const out: string[] = [];
-  let newLine = hunk.newStart;
+  const otherSide = side === "old" ? "+" : "-";
+  let lineNo = side === "old" ? hunk.oldStart : hunk.newStart;
   let firstCommentedIdx = -1;
   for (const line of hunk.lines) {
     const marker = line[0];
-    if (newLine > commentEnd) break;
+    if (lineNo > commentEnd) break;
     const isCommented =
-      marker !== "-" && newLine >= commentStart && newLine <= commentEnd;
+      marker !== otherSide && lineNo >= commentStart && lineNo <= commentEnd;
     if (isCommented && firstCommentedIdx === -1) {
       firstCommentedIdx = out.length;
     }
     out.push((isCommented ? ">" : " ") + line);
-    if (marker !== "-") newLine++;
+    if (marker !== otherSide) lineNo++;
   }
   if (firstCommentedIdx > CONTEXT_BEFORE) {
     return out.slice(firstCommentedIdx - CONTEXT_BEFORE);

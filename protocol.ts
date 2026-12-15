@@ -40,9 +40,15 @@ export interface IdeReviewResult {
 }
 
 export interface ReviewComment {
-  /** Workspace-relative path. */
+  /** Workspace-relative path on the commented side of the diff. */
   file: string;
-  /** 1-indexed start line in the post-change file. */
+  /** Commit the comment was made on. Omitted for working-tree reviews. */
+  commit?: string;
+  /** `"old"` when the comment is on the pre-change side of the diff, in
+   *  which case `file`/`line` refer to the file before the change.
+   *  Omitted for the post-change side. */
+  side?: "old";
+  /** 1-indexed start line in the commented side's file. */
   line: number;
   /** Inclusive end line for multi-line comments. Omitted for single-line. */
   endLine?: number;
@@ -61,10 +67,33 @@ export type IdeMessage = IdeContext | IdeReviewResult;
 // Pi → IDE
 // ---------------------------------------------------------------------------
 
-/** Asks the IDE to open a review session over a list of files. */
+/** Asks the IDE to open a review session over one or more changesets. */
 export interface IdeReviewRequest {
-  /** Workspace-relative paths to review. */
-  files: string[];
+  /** Changesets in display order: a single one without `commit` for the
+   *  working tree, or one per commit (oldest first). */
+  changesets: ReviewChangeset[];
+}
+
+/** One diff to review: either the working tree or a single commit. */
+export interface ReviewChangeset {
+  /** Commit SHA under review. Omitted for the working tree. */
+  commit?: string;
+  /** Commit subject. Present iff `commit` is. */
+  subject?: string;
+  /** Object the changes are diffed against: the resolved HEAD for the
+   *  working tree, the parent (or the empty tree) for a commit. Always a
+   *  full object id, so the pre-change side cannot move under the review. */
+  base: string;
+  files: ReviewFile[];
+}
+
+export interface ReviewFile {
+  /** Workspace-relative path after the change (the removed path for
+   *  deletions). */
+  path: string;
+  /** Path before the change, for renames and copies only. */
+  oldPath?: string;
+  status: "added" | "modified" | "deleted";
 }
 
 // ---------------------------------------------------------------------------

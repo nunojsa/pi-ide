@@ -58,12 +58,15 @@ as *"command 'x' not found"* when a button is clicked.
 
 ## Reviewing pi's changes
 
-Run `/ide-review` in pi. The extension then:
+Run `/ide-review` in pi (or `/ide-review <rev | A..B>` for commits). The
+extension then:
 
 1. Reveals the **Pi Review** panel in the activity bar, listing every file changed
-   against HEAD with its comment count.
-2. Opens the first file as a working-tree-vs-HEAD diff. Click any file in the
-   panel to open its diff; added and deleted files diff against an empty side.
+   against HEAD with its comment count, or, for commits, one entry per commit
+   with its files below.
+2. Opens the first file's diff: working tree vs HEAD, or the commit vs its
+   parent. Click any file in the panel to open its diff; added and deleted files
+   diff against an empty side.
 3. Lets you comment on any line of either side — hover the gutter and click the
    `+`, type, then **Post**.
 
